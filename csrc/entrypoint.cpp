@@ -52,6 +52,9 @@ public:
         enable_disk_backup_ = value;
     }
 
+    // Set through a CUDA-only entrypoint: the region's allocations can be exported.
+    bool shareable_ = false;
+
 private:
     std::optional<bool> is_interesting_region_;
     std::optional<bool> enable_cpu_backup_;
@@ -69,7 +72,7 @@ cudaError_t cudaMalloc(void **ptr, size_t size) {
         return TorchMemorySaver::instance().malloc(
             ptr, CUDAUtils::cu_ctx_get_device(), size, thread_local_config.current_tag_,
             thread_local_config.enable_cpu_backup(), thread_local_config.cpu_backup_kind(),
-            thread_local_config.enable_disk_backup());
+            thread_local_config.enable_disk_backup(), thread_local_config.shareable_);
     } else {
         return APIForwarder::call_real_cuda_malloc(ptr, size);
     }
@@ -93,7 +96,7 @@ void *tms_torch_malloc(ssize_t size, int device, cudaStream_t stream) {
     CUDA_ERROR_CHECK(TorchMemorySaver::instance().malloc(
         &ptr, CUDAUtils::cu_device_get(device), size, thread_local_config.current_tag_,
         thread_local_config.enable_cpu_backup(), thread_local_config.cpu_backup_kind(),
-        thread_local_config.enable_disk_backup()));
+        thread_local_config.enable_disk_backup(), thread_local_config.shareable_));
     return ptr;
 }
 
@@ -193,6 +196,38 @@ int tms_resume(const char* tag) {
 uint8_t* tms_get_cpu_backup_pointer(const uint8_t* gpu_ptr, uint64_t size) {
     return TorchMemorySaver::instance().get_cpu_backup_pointer(gpu_ptr, size);
 }
+
+#if defined(USE_CUDA)
+void tms_set_shareable(bool shareable) {
+    thread_local_config.shareable_ = shareable;
+}
+
+bool tms_get_shareable() {
+    return thread_local_config.shareable_;
+}
+
+bool tms_device_supports_shareable(int device) {
+    return CUDAUtils::cu_device_supports_shareable(CUDAUtils::cu_device_get(device));
+}
+
+int64_t tms_export_handles(
+    const char* tag, TmsSharedAllocation* out_allocations, size_t capacity,
+    uint64_t* out_epoch, uint64_t* out_failed_address, int* out_driver_result) {
+    SIMPLE_CHECK(tag != nullptr, "tag should not be null");
+    return TorchMemorySaver::instance().export_handles(
+        tag, out_allocations, capacity, out_epoch, out_failed_address, out_driver_result);
+}
+
+uint64_t tms_get_tag_epoch(const char* tag) {
+    SIMPLE_CHECK(tag != nullptr, "tag should not be null");
+    return TorchMemorySaver::instance().get_tag_epoch(tag);
+}
+
+uint64_t tms_get_tag_bytes(const char* tag) {
+    SIMPLE_CHECK(tag != nullptr, "tag should not be null");
+    return TorchMemorySaver::instance().get_tag_bytes(tag);
+}
+#endif
 
 #if defined(USE_XPU)
 void tms_xpu_prewarm_devices(int n_devices) {

@@ -96,6 +96,22 @@ The retention policy is consulted on resume. Setting it to `False` does not eage
 backups for active allocations; they are released by a later non-retaining
 resume, when the allocation is freed, or when the process exits.
 
+### Sharing a Region with Another Process
+
+CUDA only. The memory of a region created with `shareable=True` can be mapped by a second process on the same device:
+
+```python
+with torch_memory_saver.region(tag="weights", shareable=True):
+    weights = torch.zeros((1_000_000_000,), dtype=torch.uint8, device='cuda')
+
+# One entry (id, device, address, size, fd) per allocation of the tag.
+epoch, allocations = torch_memory_saver.export_handles("weights")
+# Send each `fd` to the other process (e.g. `socket.send_fds`), which imports it with
+# `cuMemImportFromShareableHandle` and maps it with `cuMemMap`. Then close it here.
+```
+
+A pause releases the device memory only once the other process has unmapped it and released its imported handles, and every exported descriptor is closed: let the other process go first, then `pause`. After `resume` the tag holds new memory at the same addresses, so export again; `epoch` is one higher. `get_tag_bytes(tag)` is what a pause of the tag should release.
+
 ### Hook Modes
 
 There are two hook modes:

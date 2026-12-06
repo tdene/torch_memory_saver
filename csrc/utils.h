@@ -110,11 +110,21 @@ namespace CUDAUtils {
     #endif
 
 #elif defined(USE_CUDA)
-    static CUmemAllocationProp cu_mem_get_allocation_prop(CUdevice device) {
+    static bool cu_device_supports_shareable(CUdevice device) {
+        int flag = 0;
+        CURESULT_CHECK(cuDeviceGetAttribute(&flag, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED, device));
+        return flag != 0;
+    }
+
+    static CUmemAllocationProp cu_mem_get_allocation_prop(CUdevice device, bool shareable) {
         CUmemAllocationProp prop = {};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         prop.location.id = device;
+        if (shareable) {
+            // cuMemExportToShareableHandle refuses a handle that was created without the request.
+            prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+        }
 
         int flag = 0;
         CURESULT_CHECK(cuDeviceGetAttribute(&flag, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, device));
@@ -125,8 +135,8 @@ namespace CUDAUtils {
         return prop;
     }
 
-    static size_t cu_mem_get_allocation_size(size_t raw_size, CUdevice device) {
-        const CUmemAllocationProp prop = cu_mem_get_allocation_prop(device);
+    static size_t cu_mem_get_allocation_size(size_t raw_size, CUdevice device, bool shareable) {
+        const CUmemAllocationProp prop = cu_mem_get_allocation_prop(device, shareable);
         size_t granularity = 0;
         CURESULT_CHECK(cuMemGetAllocationGranularity(
             &granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
@@ -137,8 +147,8 @@ namespace CUDAUtils {
         return ((raw_size + granularity - 1) / granularity) * granularity;
     }
 
-    static cudaError_t cu_mem_create(CUmemGenericAllocationHandle *alloc_handle, size_t allocation_size, CUdevice device) {
-        const CUmemAllocationProp prop = cu_mem_get_allocation_prop(device);
+    static cudaError_t cu_mem_create(CUmemGenericAllocationHandle *alloc_handle, size_t allocation_size, CUdevice device, bool shareable) {
+        const CUmemAllocationProp prop = cu_mem_get_allocation_prop(device, shareable);
 
         CUresult ret = cuMemCreate(alloc_handle, allocation_size, &prop, 0);
         if (ret == CUDA_ERROR_OUT_OF_MEMORY) {

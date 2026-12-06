@@ -6,10 +6,10 @@ import logging
 import os
 from collections import defaultdict
 from contextlib import contextmanager
-from typing import Literal, Optional
+from typing import Literal, NamedTuple, Optional
 import torch
 
-from .binary_wrapper import BinaryWrapper
+from .binary_wrapper import BinaryWrapper, SharedAllocationStruct
 from .hooks.base import HookUtilBase, HookMode
 from .utils import is_xpu
 
@@ -17,6 +17,26 @@ logger = logging.getLogger(__name__)
 
 _TAG_DEFAULT = "default"
 CpuBackupBackend = Literal["mmap", "pinned"]
+
+# TmsExportStatus of csrc/core.h.
+_EXPORT_TAG_PAUSED = -1
+_EXPORT_TAG_PARTLY_PAUSED = -2
+_EXPORT_NOT_SHAREABLE = -3
+_EXPORT_DRIVER_REFUSED = -4
+
+
+class SharedAllocation(NamedTuple):
+    """One allocation of a tag, as export_handles() returns it."""
+
+    # The order in which the process made its allocations. Never changes, never reused.
+    id: int
+    # The CUDA device ordinal in this process.
+    device: int
+    # The allocation's range in this process; a tensor of it is at data_ptr() - address.
+    address: int
+    size: int
+    # A descriptor of the allocation's device memory, owned by the caller.
+    fd: int
 
 
 class TorchMemorySaver:
@@ -31,6 +51,7 @@ class TorchMemorySaver:
         enable_cpu_backup: bool = False,
         enable_disk_backup: bool = False,
         cpu_backup_backend: Optional[CpuBackupBackend] = None,
+        shareable: bool = False,
     ):
         """Context manager for memory saving with optional tag.
 
@@ -43,6 +64,9 @@ class TorchMemorySaver:
         "pinned" (default; cudaMallocHost/hipHostMalloc) or "mmap" (reclaimable
         RSS on CUDA). ROCm is pinned-only. XPU uses pageable malloc and does not
         take cpu_backup_backend.
+
+        shareable makes the region's device memory exportable to another process
+        (see export_handles). CUDA only.
         """
         self._validate_cpu_backup_backend(enable_cpu_backup, cpu_backup_backend)
         self._ensure_initialized()
@@ -53,6 +77,7 @@ class TorchMemorySaver:
             enable_cpu_backup=enable_cpu_backup,
             enable_disk_backup=enable_disk_backup,
             cpu_backup_backend=cpu_backup_backend,
+            shareable=shareable,
         ):
             yield
 
@@ -89,6 +114,42 @@ class TorchMemorySaver:
         """Resume memory for specific tag or all memory if tag is None"""
         self._ensure_initialized()
         self._impl.resume(tag=tag)
+
+    def export_handles(self, tag: str) -> tuple[int, list[SharedAllocation]]:
+        """Export the device memory of a tag's allocations to another process. CUDA only.
+
+        Returns the tag's epoch and one SharedAllocation for every allocation of the tag,
+        in the order the allocations were made. Every allocation has to come from a
+        region with shareable=True, and the tag must not be paused. On an error nothing
+        is exported.
+
+        The other process imports each descriptor (cuMemImportFromShareableHandle) and
+        maps it into a range of its own (cuMemMap). The caller owns the descriptors and
+        closes them once the other process has imported them. They are close-on-exec;
+        a forked child that does not exec still inherits them. One descriptor per
+        allocation is open until then, within the process's limit of open files.
+
+        The descriptors name the memory the tag holds until its next pause(). That pause
+        releases the device memory only when the other process has unmapped it and
+        released its imported handles and every descriptor is closed, so the other
+        process lets go first. A resume() gives the tag new memory at the same addresses
+        and raises its epoch by one: export again.
+        """
+        self._ensure_initialized()
+        return self._impl.export_handles(tag)
+
+    def get_tag_epoch(self, tag: str) -> int:
+        """The number of resume() calls that gave the tag new memory. CUDA only."""
+        self._ensure_initialized()
+        return self._impl.get_tag_epoch(tag)
+
+    def get_tag_bytes(self, tag: str) -> int:
+        """The device memory of the tag's allocations, paused or not. CUDA only.
+
+        A pause() of the tag releases this much once nothing else holds the memory.
+        """
+        self._ensure_initialized()
+        return self._impl.get_tag_bytes(tag)
 
     # for compatibility
     @property
@@ -202,6 +263,7 @@ class _TorchMemorySaverImpl:
         enable_cpu_backup: bool,
         enable_disk_backup: bool,
         cpu_backup_backend: Optional[CpuBackupBackend],
+        shareable: bool = False,
     ):
         if self._is_xpu and enable_disk_backup:
             raise NotImplementedError(
@@ -212,7 +274,15 @@ class _TorchMemorySaverImpl:
         # Key by device too: a MemPool is bound to its creation device, so a
         # multi-device process must not reuse one device's pool on another.
         # Include backend so torch-mode pool reuse cannot stick the first kind.
+        # Include shareable: a segment's handle is created for the region that made it.
         device = self._current_device()
+        if shareable:
+            self._require_shareable_support("region(shareable=True)")
+            if not self._binary_wrapper.cdll.tms_device_supports_shareable(device):
+                raise NotImplementedError(
+                    f"TorchMemorySaver.region(shareable=True): device {device} cannot "
+                    "export memory as a file descriptor."
+                )
         resolved_cpu_backup_backend = ""
         if enable_cpu_backup:
             resolved_cpu_backup_backend = (
@@ -225,6 +295,7 @@ class _TorchMemorySaverImpl:
             enable_disk_backup,
             resolved_cpu_backup_backend,
             device,
+            shareable,
         )
         mem_pool = self._mem_pools[key]
         with self._device_module.use_mem_pool(mem_pool):
@@ -233,6 +304,7 @@ class _TorchMemorySaverImpl:
                 enable_cpu_backup=enable_cpu_backup,
                 enable_disk_backup=enable_disk_backup,
                 cpu_backup_backend=cpu_backup_backend,
+                shareable=shareable,
             ):
                 yield
 
@@ -266,6 +338,7 @@ class _TorchMemorySaverImpl:
         enable_cpu_backup: bool,
         cpu_backup_backend: Optional[CpuBackupBackend],
         enable_disk_backup: bool = False,
+        shareable: bool = False,
     ):
         cdll = self._binary_wrapper.cdll
         orig_tag = cdll.tms_get_current_tag().decode("utf-8")
@@ -273,6 +346,7 @@ class _TorchMemorySaverImpl:
         orig_enable_cpu_backup = cdll.tms_get_enable_cpu_backup()
         orig_cpu_backup_backend = cdll.tms_get_cpu_backup_backend().decode("utf-8")
         orig_enable_disk_backup = cdll.tms_get_enable_disk_backup()
+        orig_shareable = self._binary_wrapper.get_shareable()
         expected_cpu_backup_backend = cpu_backup_backend or orig_cpu_backup_backend
 
         self._binary_wrapper.set_config(
@@ -281,6 +355,7 @@ class _TorchMemorySaverImpl:
             enable_cpu_backup=enable_cpu_backup,
             cpu_backup_backend=cpu_backup_backend,
             enable_disk_backup=enable_disk_backup,
+            shareable=shareable,
         )
         try:
             yield
@@ -292,6 +367,7 @@ class _TorchMemorySaverImpl:
                 == expected_cpu_backup_backend
             )
             assert cdll.tms_get_enable_disk_backup() == enable_disk_backup
+            assert self._binary_wrapper.get_shareable() == shareable
             assert cdll.tms_get_current_tag().decode("utf-8") == tag
             self._binary_wrapper.set_config(
                 tag=orig_tag,
@@ -299,6 +375,7 @@ class _TorchMemorySaverImpl:
                 enable_cpu_backup=orig_enable_cpu_backup,
                 cpu_backup_backend=orig_cpu_backup_backend,
                 enable_disk_backup=orig_enable_disk_backup,
+                shareable=orig_shareable,
             )
 
     @contextmanager
@@ -346,6 +423,72 @@ class _TorchMemorySaverImpl:
                     "resolving the failure (e.g. free device memory)."
                 )
             self._xpu_sync_affected_devices(tag)
+
+    def _require_shareable_support(self, what: str) -> None:
+        if not self._binary_wrapper.supports_shareable:
+            raise NotImplementedError(f"TorchMemorySaver.{what} is supported on CUDA only.")
+
+    def export_handles(self, tag: str) -> tuple[int, list[SharedAllocation]]:
+        self._require_shareable_support("export_handles()")
+        epoch = ctypes.c_uint64()
+        failed_address = ctypes.c_uint64()
+        driver_result = ctypes.c_int()
+        capacity = 0
+        while True:
+            buf = (SharedAllocationStruct * capacity)()
+            count = self._binary_wrapper.cdll.tms_export_handles(
+                tag.encode("utf-8"),
+                buf,
+                capacity,
+                ctypes.byref(epoch),
+                ctypes.byref(failed_address),
+                ctypes.byref(driver_result),
+            )
+            if count == _EXPORT_TAG_PAUSED:
+                raise RuntimeError(
+                    f"torch_memory_saver.export_handles: tag '{tag}' is paused: its "
+                    "allocations hold no device memory to share. Resume it, then export; "
+                    "nothing was exported."
+                )
+            if count == _EXPORT_TAG_PARTLY_PAUSED:
+                raise RuntimeError(
+                    f"torch_memory_saver.export_handles: tag '{tag}' has paused and active "
+                    "allocations; nothing was exported."
+                )
+            if count == _EXPORT_NOT_SHAREABLE:
+                raise ValueError(
+                    "torch_memory_saver.export_handles: the allocation at "
+                    f"{failed_address.value:#x} of tag '{tag}' was made in a region without "
+                    "shareable=True; nothing was exported."
+                )
+            if count == _EXPORT_DRIVER_REFUSED:
+                raise RuntimeError(
+                    "torch_memory_saver.export_handles: the driver refused to export the "
+                    f"allocation at {failed_address.value:#x} (CUresult {driver_result.value}); "
+                    "nothing was exported."
+                )
+            assert count >= 0, f"unknown tms_export_handles status {count}"
+            # More allocations than the buffer holds: nothing was exported; size it and repeat.
+            if count <= capacity:
+                return epoch.value, [
+                    SharedAllocation(
+                        id=entry.id,
+                        device=entry.device,
+                        address=entry.address,
+                        size=entry.size,
+                        fd=entry.fd,
+                    )
+                    for entry in buf[:count]
+                ]
+            capacity = count
+
+    def get_tag_epoch(self, tag: str) -> int:
+        self._require_shareable_support("get_tag_epoch()")
+        return int(self._binary_wrapper.cdll.tms_get_tag_epoch(tag.encode("utf-8")))
+
+    def get_tag_bytes(self, tag: str) -> int:
+        self._require_shareable_support("get_tag_bytes()")
+        return int(self._binary_wrapper.cdll.tms_get_tag_bytes(tag.encode("utf-8")))
 
     def _xpu_sync_affected_devices(self, tag: Optional[str]):
         for device in self._xpu_affected_devices(tag):

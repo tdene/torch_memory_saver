@@ -190,6 +190,7 @@ class TestGpuValidationCommand:
         assert "--no-deps" in script
         assert "test_configure_subprocess.py" in script
         assert "test_examples.py" in script
+        assert "test_shareable.py" in script
         assert "test_utils.py" in script
         assert "pytest -p pytest_skip_gate test -vv -ra" in script
         assert "timeout --signal=TERM --kill-after=30s 3600s" in script

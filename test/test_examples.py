@@ -21,6 +21,7 @@ from examples import (
     multi_device_torch_mode,
     training_engine,
     nested_region,
+    shareable,
     xpu_scenarios,
 )
 
@@ -193,6 +194,48 @@ def test_nested_region():
         change_env("TMS_INIT_ENABLE_CPU_BACKUP", "1")
     ):
         _test_core(nested_region.run, hook_mode="preload")
+
+
+@_skip_on_xpu
+@pytest.mark.skipif(torch.version.hip is not None, reason="shareable regions are CUDA-only")
+@pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+def test_shareable(hook_mode):
+    _test_core(shareable.run, hook_mode=hook_mode)
+
+
+@_skip_on_xpu
+@pytest.mark.skipif(torch.version.hip is not None, reason="shareable regions are CUDA-only")
+@pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+def test_shareable_with_cpu_backup(hook_mode):
+    _test_core(shareable.run_with_cpu_backup, hook_mode=hook_mode)
+
+
+@_skip_on_xpu
+@pytest.mark.skipif(torch.version.hip is not None, reason="shareable regions are CUDA-only")
+@pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+def test_shareable_pause_while_mapped(hook_mode):
+    _test_core(shareable.run_pause_while_mapped, hook_mode=hook_mode)
+
+
+@_skip_on_xpu
+@pytest.mark.skipif(torch.version.hip is not None, reason="shareable regions are CUDA-only")
+@pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+def test_shareable_pause_with_open_descriptor(hook_mode):
+    _test_core(shareable.run_pause_with_open_descriptor, hook_mode=hook_mode)
+
+
+@_skip_on_xpu
+@pytest.mark.skipif(torch.version.hip is not None, reason="shareable regions are CUDA-only")
+@pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+def test_shareable_refusals(hook_mode):
+    _test_core(shareable.run_refusals, hook_mode=hook_mode)
+
+
+@_skip_on_xpu
+@pytest.mark.skipif(torch.version.hip is not None, reason="shareable regions are CUDA-only")
+@pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+def test_shareable_free_and_allocate_again(hook_mode):
+    _test_core(shareable.run_free_and_allocate_again, hook_mode=hook_mode)
 
 
 def _test_core(fn, hook_mode):

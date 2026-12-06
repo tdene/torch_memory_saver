@@ -346,7 +346,7 @@ def _assert_cpu_backup_released_on_allocation_free(device: int, paused: bool) ->
         assert torch.equal(tensor.cpu(), expected)
 
     # MemPool key includes resolved cpu_backup_backend (default pinned).
-    pool_key = (tag, True, False, "pinned", device)
+    pool_key = (tag, True, False, "pinned", device, False)
     pool = torch_memory_saver._impl._mem_pools.pop(pool_key)
     torch.cuda.synchronize(device)
     del backup
